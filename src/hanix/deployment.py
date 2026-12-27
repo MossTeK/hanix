@@ -52,6 +52,13 @@ class ProcessRunner:
         return result.stdout
 
 
+def nix_git_remote(remote: str) -> str:
+    """Use Git transport for HTTPS sources so Git credential helpers apply."""
+    if remote.startswith("https://"):
+        return "git+" + remote
+    return remote
+
+
 @dataclass(frozen=True)
 class PrebuildRequest:
     """Describe one immutable remote system build."""
@@ -84,7 +91,7 @@ class RemotePrebuilder:
         """Build and inspect one revision-pinned target system closure."""
         self._validate(request)
         reference = (
-            f"{request.fleet_remote}?rev={request.fleet_revision}"
+            f"{nix_git_remote(request.fleet_remote)}?rev={request.fleet_revision}"
             f"#nixosConfigurations.{request.hostname}.config.system.build.toplevel"
         )
         output = self._runner.run(
@@ -163,7 +170,7 @@ class RemoteSourceResolver:
     def resolve(self, request: RemoteSourceRequest) -> RemoteSourceResult:
         """Fetch source metadata without creating a persistent fleet checkout."""
         self._validate(request)
-        reference = f"{request.remote}?rev={request.revision}"
+        reference = f"{nix_git_remote(request.remote)}?rev={request.revision}"
         metadata = self._runner.run(
             (
                 "nix",
@@ -230,7 +237,7 @@ class RevisionResolver:
         self._validate(request)
         output = self._runner.run(("git", "ls-remote", request.remote, request.ref))
         revision = self._parse_revision(output)
-        reference = f"{request.remote}?rev={revision}#hanixManifest"
+        reference = f"{nix_git_remote(request.remote)}?rev={revision}#hanixManifest"
         manifest_output = self._runner.run(
             ("nix", "eval", "--json", "--no-write-lock-file", reference)
         )

@@ -13,6 +13,7 @@ from hanix.deployment import (
     RemoteSourceResolver,
     StageBuilder,
     StageRequest,
+    nix_git_remote,
 )
 from hanix.maintenance import DrainRequest, NodeDrainCoordinator
 from hanix.manifest import InstalledManifestReader, ManifestError
@@ -108,7 +109,7 @@ class DeploymentService:
             self._operations.transition(inputs.operation_id, "building", self._now())
             staged = StageBuilder(self._runner).stage(
                 StageRequest(
-                    f"{inputs.remote}?rev={inputs.revision}#nixosConfigurations.{inputs.node}.config.system.build.toplevel",
+                    f"{nix_git_remote(inputs.remote)}?rev={inputs.revision}#nixosConfigurations.{inputs.node}.config.system.build.toplevel",
                     inputs.gc_root,
                     inputs.timeout_seconds,
                 )

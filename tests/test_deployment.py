@@ -49,6 +49,7 @@ class TestRemotePrebuilder:
             )
         )
         assert "?rev=" + "a" * 40 in result.flake_reference
+        assert result.flake_reference.startswith("git+https://")
         assert result.closure_identity == "sha256-test"
         assert "--no-write-lock-file" in runner.calls[0]
         assert "--no-update-lock-file" in runner.calls[0]
@@ -78,6 +79,7 @@ class TestRemoteSourceResolver:
             )
         )
         assert "?rev=" + "a" * 40 in result.flake_reference
+        assert result.flake_reference.startswith("git+https://")
         assert "#" not in result.flake_reference
         assert "/run/secrets/fleet-read" not in result.metadata
         assert runner.calls[0][:4] == ("nix", "flake", "metadata", "--json")
@@ -103,17 +105,23 @@ class TestRevisionResolver:
     def test_pins_manifest_to_resolved_commit(self) -> None:
         """Evaluate the manifest from the commit returned by Git."""
         runner = FakeBuildRunner()
-        runner.run = lambda arguments: (
-            "b" * 40 + "\trefs/heads/main\n"
-            if arguments[0] == "git"
-            else '{"schemaVersion":1,"revision":"'
-            + "b" * 40
-            + '","nodes":[],"applications":[]}'
-        )
+
+        def response(arguments: tuple[str, ...]) -> str:
+            runner.calls.append(arguments)
+            return (
+                "b" * 40 + "\trefs/heads/main\n"
+                if arguments[0] == "git"
+                else '{"schemaVersion":1,"revision":"'
+                + "b" * 40
+                + '","nodes":[],"applications":[]}'
+            )
+
+        runner.run = response
         result = RevisionResolver(runner).resolve(
             RevisionRequest("https://github.example/fleet.git", "refs/heads/main")
         )
         assert result.revision == "b" * 40
+        assert runner.calls[1][-1].startswith("git+https://")
         assert result.manifest["schemaVersion"] == 1
 
     def test_rejects_unapproved_ref_or_manifest(self) -> None:
