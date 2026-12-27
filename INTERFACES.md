@@ -29,6 +29,19 @@ from etcd's Raft leader, reads desired and observed state, and writes bounded,
 auditable assignments. Neither daemon requires the portal or application
 database to start.
 
+## Read-only application directory
+
+The controller may expose `GET /v1/app-directory` on an explicitly configured
+private IPv4 listener. The listener is optional, must bind to a private or
+loopback address, and must be restricted by the fleet firewall to its approved
+Portal consumers; it must not be routed through public ingress. The response
+contains registry identity/display metadata only for applications with a
+currently unexpired route published by the controller. It omits node addresses,
+ports, raw runtime records and secret-bearing fields. An expired or missing
+route is omitted, and an unavailable controller projection returns `503` rather
+than a stale success. Portal still enforces each user's application grants
+before returning records to a browser.
+
 ## Application record
 
 An application record is a versioned typed declaration containing an instance
