@@ -78,6 +78,14 @@ class TemplateInitializer:
 class FleetHydrator:
     """Write one reviewed node declaration from transient enrollment facts."""
 
+    _hostname_setting = re.compile(
+        r'^\s*networking\.hostName\s*=\s*"([^"]+)"\s*;', re.MULTILINE
+    )
+    _address_setting = re.compile(
+        r'^\s*services\.hanix\.fleet\.address\s*=\s*"([^"]+)"\s*;',
+        re.MULTILINE,
+    )
+
     def hydrate(self, destination: Path, facts_file: Path) -> Path:
         """Create or idempotently replace a hostname-selected native declaration."""
         facts = self._read_facts(facts_file)
@@ -125,6 +133,7 @@ class FleetHydrator:
             raise FleetDiscoveryError("slave hydration requires at least one vip_peer")
         node_recipient = self._recipient(facts, "node_age_recipient")
         recovery_recipient = self._recipient(facts, "recovery_age_recipient")
+        self._validate_node_identity(destination, hostname, address)
         declaration = destination / "nodes" / hostname / "configuration.nix"
         role_group = "masters" if role == "master" else "slaves"
         for group in ("common", role_group, *groups):
@@ -179,6 +188,52 @@ class FleetHydrator:
         declaration.write_text(text, encoding="utf-8")
         self._update_sops_policy(destination, node_recipient, recovery_recipient)
         return declaration
+
+    def _validate_node_identity(
+        self, destination: Path, hostname: str, address: str
+    ) -> None:
+        """Reject a different node declaration that claims this hostname or IP."""
+        nodes = destination / "nodes"
+        if nodes.is_symlink():
+            raise FleetDiscoveryError("node directory must not be a symlink")
+        if not nodes.exists():
+            return
+        for name in NodeDiscovery().discover(nodes):
+            declaration = nodes / name / "configuration.nix"
+            content = declaration.read_text(encoding="utf-8")
+            hostname_match = self._hostname_setting.search(content)
+            address_match = self._address_setting.search(content)
+            if hostname_match is None:
+                raise FleetDiscoveryError(
+                    f"node declaration lacks a literal hostname: {name}"
+                )
+            existing_hostname = hostname_match.group(1)
+            if existing_hostname == hostname and name != hostname:
+                raise FleetDiscoveryError(
+                    "hostname is already declared by a different node directory"
+                )
+            if existing_hostname != name:
+                raise FleetDiscoveryError(
+                    f"node declaration hostname conflicts with directory: {name}"
+                )
+            if address_match is None:
+                raise FleetDiscoveryError(
+                    f"node declaration lacks a literal fleet address: {name}"
+                )
+            try:
+                existing_address = ipaddress.ip_address(address_match.group(1))
+            except ValueError as error:
+                raise FleetDiscoveryError(
+                    f"node declaration has an invalid fleet address: {name}"
+                ) from error
+            if name == hostname:
+                if existing_address != ipaddress.ip_address(address):
+                    raise FleetDiscoveryError(
+                        "existing node declaration conflicts with requested address"
+                    )
+                continue
+            if existing_address == ipaddress.ip_address(address):
+                raise FleetDiscoveryError(f"address is already assigned by node {name}")
 
     def _nix_list(self, values: list[str]) -> str:
         """Render string values as a native Nix list."""

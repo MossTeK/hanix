@@ -1,6 +1,7 @@
 """Tests for safe deterministic fleet source discovery."""
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -188,3 +189,91 @@ class TestFleetHydrator:
         destination = self._prepare_groups(tmp_path / "fleet")
         with pytest.raises(FleetDiscoveryError, match="groups must be a list"):
             FleetHydrator().hydrate(destination, facts)
+
+    def test_hydration_is_idempotent_and_rejects_duplicate_node_identity(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep repeated hydration stable and reject hostname or address reuse."""
+        destination = self._prepare_groups(tmp_path / "fleet")
+
+        def facts_file(name: str, address: str) -> Path:
+            facts = {
+                "hostname": name,
+                "role": "slave",
+                "groups": [],
+                "address": address,
+                "prefix_length": 24,
+                "interface": "eth0",
+                "gateway": "192.0.2.1",
+                "dns": ["192.0.2.1"],
+                "vip": "192.0.2.20",
+                "vip_peers": ["192.0.2.22"],
+                "disk": "disk-test",
+                "admin_key": "ssh-ed25519 AAAATEST",
+                "node_age_recipient": "age1" + "a" * 24,
+                "recovery_age_recipient": "age1" + "b" * 24,
+                "bootstrap_credential": "test-secret-not-for-storage",
+            }
+            path = tmp_path / f"{name}.json"
+            path.write_text(json.dumps(facts), encoding="utf-8")
+            return path
+
+        hydrator = FleetHydrator()
+        declaration = hydrator.hydrate(
+            destination, facts_file("slave-01", "192.0.2.11")
+        )
+        original = declaration.read_bytes()
+        policy = (destination / ".sops.yaml").read_bytes()
+        hydrator.hydrate(destination, facts_file("slave-01", "192.0.2.11"))
+        assert declaration.read_bytes() == original
+        assert (destination / ".sops.yaml").read_bytes() == policy
+        assert "test-secret-not-for-storage" not in original.decode()
+        assert "test-secret-not-for-storage" not in policy.decode()
+        assert not (declaration.parent / "node-facts.json").exists()
+
+        with pytest.raises(
+            FleetDiscoveryError, match="conflicts with requested address"
+        ):
+            hydrator.hydrate(destination, facts_file("slave-01", "192.0.2.99"))
+        with pytest.raises(FleetDiscoveryError, match="already assigned"):
+            hydrator.hydrate(destination, facts_file("slave-02", "192.0.2.11"))
+        assert declaration.read_bytes() == original
+        assert not (destination / "nodes" / "slave-02").exists()
+
+    def test_rejects_hostname_claimed_from_another_node_directory(
+        self, tmp_path: Path
+    ) -> None:
+        """Do not hydrate a second directory with the same declared hostname."""
+        destination = self._prepare_groups(tmp_path / "fleet")
+        existing = destination / "nodes" / "existing-node" / "configuration.nix"
+        existing.parent.mkdir(parents=True)
+        existing.write_text(
+            'networking.hostName = "new-node";\n'
+            'services.hanix.fleet.address = "192.0.2.10";\n',
+            encoding="utf-8",
+        )
+        facts = tmp_path / "facts.json"
+        facts.write_text(
+            json.dumps(
+                {
+                    "hostname": "new-node",
+                    "role": "slave",
+                    "groups": [],
+                    "address": "192.0.2.11",
+                    "prefix_length": 24,
+                    "interface": "eth0",
+                    "gateway": "192.0.2.1",
+                    "dns": ["192.0.2.1"],
+                    "vip": "192.0.2.20",
+                    "vip_peers": ["192.0.2.12"],
+                    "disk": "disk-test",
+                    "admin_key": "ssh-ed25519 AAAATEST",
+                    "node_age_recipient": "age1" + "a" * 24,
+                    "recovery_age_recipient": "age1" + "b" * 24,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(FleetDiscoveryError, match="already declared"):
+            FleetHydrator().hydrate(destination, facts)
+        assert not (destination / "nodes" / "new-node").exists()
