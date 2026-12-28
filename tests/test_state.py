@@ -21,3 +21,15 @@ class TestApplicationStateMachine:
         with pytest.raises(StateTransitionError):
             machine.transition(current, "healthy")
         assert machine.transition(current, "blocked").state == "blocked"
+
+    def test_unhealthy_failover_can_end_failed_but_not_healthy(self) -> None:
+        """Keep transient degradation and exhausted failure distinct from healthy."""
+        machine = ApplicationStateMachine()
+        healthy = ApplicationState("healthy", True, "node-a", True, True, True, True)
+        unhealthy = machine.transition(healthy, "unhealthy")
+        failing_over = machine.transition(unhealthy, "failing_over")
+        failed = machine.transition(failing_over, "failed")
+
+        assert failed.state == "failed"
+        with pytest.raises(StateTransitionError):
+            machine.transition(failed, "healthy")
