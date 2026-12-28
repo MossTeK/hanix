@@ -42,6 +42,23 @@ route is omitted, and an unavailable controller projection returns `503` rather
 than a stale success. Portal still enforces each user's application grants
 before returning records to a browser.
 
+## Private operator move API
+
+The same private listener may expose `POST /v1/operations/move` and
+`GET /v1/operations/{operationId}` only when exact private IPv4 clients are
+configured. Fleet firewall rules must restrict the listener to Portal server
+nodes; the API must never be routed through public ingress. A move request
+contains a UUID `operationId`, `instanceId`, eligible `targetNode`, the
+authenticated `requestedBy` identity, and `confirmed: true`. The controller
+validates the accepted manifest and target observations, then queues the
+one-shot request only under its leadership lease. It uses the existing fenced
+release and assignment path and never starts or stops units directly. The
+response is a safe operation record with `queued`, `waiting`, `moving`,
+`activating`, `succeeded` or `failed` state and may include a bounded reason,
+target node, and generation. Operation reads return `404` when missing or when
+the caller is outside the configured allowlist. Requests have a short lease
+and expired requests fail visibly.
+
 ## Application record
 
 An application record is a versioned typed declaration containing an instance

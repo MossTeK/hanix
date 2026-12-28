@@ -3,8 +3,10 @@
 import argparse
 import json
 import math
+import re
 import signal
 import time
+import uuid
 from pathlib import Path
 from threading import Event
 from typing import cast
@@ -28,6 +30,7 @@ class ControllerDaemon:
         )
         self._interval = arguments.interval
         self._directory_bind = arguments.directory_bind
+        self._control_clients = tuple(arguments.control_client)
         self._manifest_directory = Path("/etc/hanix")
         self._stop = Event()
 
@@ -42,7 +45,11 @@ class ControllerDaemon:
                 raise RuntimeError("controller leadership is already held")
             if self._directory_bind:
                 directory = AppDirectoryServer(
-                    self._directory_bind, self._app_directory
+                    self._directory_bind,
+                    self._app_directory,
+                    self._submit_operator_move if self._control_clients else None,
+                    self._get_operator_operation if self._control_clients else None,
+                    self._control_clients,
                 )
                 directory.start()
             self._publish_desired_manifest()
@@ -62,6 +69,129 @@ class ControllerDaemon:
         return build_app_directory(
             self._client.get("/hanix/v1/manifest/current"),
             self._client.get("/hanix/v1/routes/current"),
+        )
+
+    def _submit_operator_move(self, payload: dict[str, object]) -> dict[str, object]:
+        """Queue one confirmed application move under the current leader lease."""
+        operation_id = payload.get("operationId")
+        instance = payload.get("instanceId")
+        target = payload.get("targetNode")
+        actor = payload.get("requestedBy")
+        if not isinstance(operation_id, str):
+            raise ValueError("operation ID is invalid")
+        try:
+            parsed_operation_id = uuid.UUID(operation_id)
+        except ValueError as error:
+            raise ValueError("operation ID is invalid") from error
+        if str(parsed_operation_id) != operation_id:
+            raise ValueError("operation ID must be canonical lowercase UUID")
+        if not isinstance(instance, str) or not re.fullmatch(
+            r"[a-z][a-z0-9-]{0,62}", instance
+        ):
+            raise ValueError("application identity is invalid")
+        if not isinstance(target, str) or not re.fullmatch(
+            r"[a-z][a-z0-9-]{0,62}", target
+        ):
+            raise ValueError("target node identity is invalid")
+        if not isinstance(actor, str) or not actor.strip() or len(actor) > 100:
+            raise ValueError("requesting administrator is invalid")
+        if payload.get("confirmed") is not True:
+            raise ValueError("operator confirmation is required")
+        manifest_raw = self._client.get("/hanix/v1/manifest/current")
+        try:
+            manifest = json.loads(manifest_raw) if manifest_raw else None
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise RuntimeError("accepted desired manifest is unavailable") from error
+        applications = (
+            manifest.get("applications") if isinstance(manifest, dict) else None
+        )
+        app = (
+            next(
+                (
+                    item
+                    for item in applications
+                    if isinstance(item, dict) and item.get("instanceId") == instance
+                ),
+                None,
+            )
+            if isinstance(applications, list)
+            else None
+        )
+        if app is None:
+            raise ValueError("application is not present in the accepted manifest")
+        eligible = app.get("eligibleNodes", [])
+        if not isinstance(eligible, list) or target not in eligible:
+            raise ValueError("target node is not eligible for this application")
+        existing_raw = self._client.get(f"/hanix/v1/operator/operations/{operation_id}")
+        if existing_raw is not None:
+            existing = self._get_operator_operation(operation_id)
+            if (
+                existing is not None
+                and existing.get("instanceId") == instance
+                and existing.get("targetNode") == target
+                and existing.get("requestedBy") == actor.strip()
+            ):
+                return existing
+            raise RuntimeError("operation ID is already in use")
+        now = time.time()
+        operation = {
+            "operationId": operation_id,
+            "action": "move-application",
+            "instanceId": instance,
+            "targetNode": target,
+            "requestedBy": actor.strip(),
+            "state": "queued",
+            "createdAt": now,
+            "updatedAt": now,
+        }
+        request = {
+            "operationId": operation_id,
+            "targetNode": target,
+            "expiresAt": now + 900,
+        }
+        request_lease = self._client.grant_lease(900)
+        accepted = self._client.queue_operator_move(
+            f"/hanix/v1/operator/operations/{operation_id}",
+            json.dumps(operation, sort_keys=True),
+            f"/hanix/v1/operator/requests/{instance}",
+            json.dumps(request, sort_keys=True),
+            self._leader.session_id,
+            request_lease,
+        )
+        if not accepted:
+            raise RuntimeError(
+                "application already has an active move or leadership changed"
+            )
+        return operation
+
+    def _get_operator_operation(self, operation_id: str) -> dict[str, object] | None:
+        """Return one redacted operator operation record."""
+        raw = self._client.get(f"/hanix/v1/operator/operations/{operation_id}")
+        try:
+            value = json.loads(raw) if raw else None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _update_operator_operation(
+        self,
+        operation_id: object,
+        state: str,
+        reason: str | None = None,
+        **values: object,
+    ) -> None:
+        """Persist safe progress for one leader-accepted operator request."""
+        if not isinstance(operation_id, str):
+            return
+        current = self._get_operator_operation(operation_id)
+        if current is None:
+            return
+        update = {**current, **values, "state": state, "updatedAt": time.time()}
+        if reason is not None:
+            update["reason"] = reason
+        self._client.put(
+            f"/hanix/v1/operator/operations/{operation_id}",
+            json.dumps(update, sort_keys=True),
         )
 
     def _request_stop(self, signum: int, _frame: object) -> None:
@@ -307,6 +437,52 @@ class ControllerDaemon:
             if owner_raw
             else None
         )
+        move_key = f"/hanix/v1/operator/requests/{instance}"
+        move_raw = self._client.get(move_key)
+        move = None
+        if move_raw is not None:
+            try:
+                candidate_move = json.loads(move_raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                candidate_move = None
+            if not isinstance(candidate_move, dict):
+                self._client.delete_if_value(move_key, move_raw)
+            elif not isinstance(
+                candidate_move.get("operationId"), str
+            ) or not isinstance(candidate_move.get("targetNode"), str):
+                self._update_operator_operation(
+                    candidate_move.get("operationId"),
+                    "failed",
+                    "move request is malformed",
+                )
+                self._client.delete_if_value(move_key, move_raw)
+            elif not isinstance(
+                candidate_move.get("expiresAt"), (int, float)
+            ) or isinstance(candidate_move.get("expiresAt"), bool):
+                self._update_operator_operation(
+                    candidate_move.get("operationId"),
+                    "failed",
+                    "move request is malformed",
+                )
+                self._client.delete_if_value(move_key, move_raw)
+            elif candidate_move["expiresAt"] <= now:
+                self._update_operator_operation(
+                    candidate_move.get("operationId"),
+                    "failed",
+                    "move request expired before completion",
+                )
+                self._client.delete_if_value(move_key, move_raw)
+            elif candidate_move["targetNode"] not in cast(
+                list[object], app.get("eligibleNodes", [])
+            ):
+                self._update_operator_operation(
+                    candidate_move.get("operationId"),
+                    "failed",
+                    "target node is no longer eligible",
+                )
+                self._client.delete_if_value(move_key, move_raw)
+            else:
+                move = candidate_move
         dependencies = cast(list[str], app.get("dependencies", []))
         missing = [
             dependency
@@ -314,6 +490,13 @@ class ControllerDaemon:
             if not self._dependency_ready(dependency, now)
         ]
         if missing:
+            if move is not None and move_raw is not None:
+                self._update_operator_operation(
+                    move.get("operationId"),
+                    "failed",
+                    "application dependency is unavailable",
+                )
+                self._client.delete_if_value(move_key, move_raw)
             if isinstance(current, dict):
                 if current.get("desiredState") != "revoking":
                     self._revoke(
@@ -350,6 +533,12 @@ class ControllerDaemon:
                 ):
                     return
                 current_raw = None
+            elif move is not None and current.get("node_id") != move.get("targetNode"):
+                self._update_operator_operation(
+                    move.get("operationId"), "moving", "waiting for safe owner release"
+                )
+                self._revoke(instance, current_raw, current, "operator move", now)
+                return
             elif current.get("node_id") not in cast(
                 list[object], app.get("eligibleNodes", [])
             ):
@@ -371,6 +560,14 @@ class ControllerDaemon:
             else:
                 owner_state = self._assignment_state(instance, current, records, now)
                 if owner_state == "starting":
+                    if current.get("operationId"):
+                        self._update_operator_operation(
+                            current.get("operationId"),
+                            "activating",
+                            "target application is starting",
+                            nodeId=current.get("node_id"),
+                            generation=current.get("generation"),
+                        )
                     startup_timeout = cast(int, current.get("startupTimeout", 30))
                     lease_duration = max(
                         self._interval * 3,
@@ -394,6 +591,28 @@ class ControllerDaemon:
                     )
                     return
                 if owner_state == "healthy":
+                    if move is not None and current.get("node_id") == move.get(
+                        "targetNode"
+                    ):
+                        self._update_operator_operation(
+                            move.get("operationId"),
+                            "succeeded",
+                            "application is already healthy on the requested node",
+                            nodeId=current.get("node_id"),
+                            generation=current.get("generation"),
+                        )
+                        if move_raw is not None:
+                            self._client.delete_if_value(move_key, move_raw)
+                    if current.get("operationId"):
+                        self._update_operator_operation(
+                            current.get("operationId"),
+                            "succeeded",
+                            "target application is healthy",
+                            nodeId=current.get("node_id"),
+                            generation=current.get("generation"),
+                        )
+                        if move_raw is not None:
+                            self._client.delete_if_value(move_key, move_raw)
                     refreshed = {**current, "expiresAt": now + self._interval * 3}
                     self._replace_assignment(key, current_raw, refreshed)
                     self._client.put(
@@ -444,14 +663,36 @@ class ControllerDaemon:
             and isinstance(digest, str)
             and installed.get(node, {}).get(instance, {}).get("specDigest") == digest
         ]
-        next_node = next(
-            (
-                node
-                for node in eligible_installed
-                if not self._failed_for_spec(instance, node, cast(str, digest), now)
-            ),
-            None,
-        )
+        if move is not None:
+            target_node = cast(str, move["targetNode"])
+            if target_node not in eligible_installed:
+                self._update_operator_operation(
+                    move.get("operationId"),
+                    "waiting",
+                    "target node lacks a fresh eligible installation or resources",
+                )
+                return
+            if self._failed_for_spec(instance, target_node, cast(str, digest), now):
+                self._update_operator_operation(
+                    move.get("operationId"),
+                    "failed",
+                    "target is in the controller retry cooldown",
+                )
+                if move_raw is not None:
+                    self._client.delete_if_value(move_key, move_raw)
+                return
+            next_node = target_node
+        else:
+            next_node = None
+        if next_node is None:
+            next_node = next(
+                (
+                    node
+                    for node in eligible_installed
+                    if not self._failed_for_spec(instance, node, cast(str, digest), now)
+                ),
+                None,
+            )
         if next_node is None:
             exhausted = bool(eligible_installed)
             self._client.put(
@@ -489,6 +730,15 @@ class ControllerDaemon:
             "unit": app.get("mainUnit"),
             "units": app.get("units", [app.get("mainUnit")]),
         }
+        if move is not None:
+            assignment["operationId"] = move["operationId"]
+            self._update_operator_operation(
+                move.get("operationId"),
+                "activating",
+                "controller assigned the requested target",
+                nodeId=next_node,
+                generation=generation,
+            )
         if not self._replace_assignment(key, current_raw, assignment):
             return
         self._client.put(
@@ -868,7 +1118,16 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--interval", type=float, default=10.0)
     parser.add_argument(
         "--directory-bind",
-        help="optional private IPv4 address:port for the read-only app directory",
+        help=(
+            "optional private IPv4 address:port for the app directory and "
+            "controller API"
+        ),
+    )
+    parser.add_argument(
+        "--control-client",
+        action="append",
+        default=[],
+        help="allow one exact private IPv4 client to submit and inspect operator moves",
     )
     return parser.parse_args()
 
