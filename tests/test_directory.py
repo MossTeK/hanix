@@ -123,9 +123,7 @@ def test_directory_server_serves_only_versioned_json_endpoint() -> None:
     server = AppDirectoryServer(f"127.0.0.1:{port}", lambda: expected)
     server.start()
     try:
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/app-directory"
-        )
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/app-directory")
         with urllib.request.urlopen(request, timeout=2) as response:
             assert response.status == 200
             assert response.headers["Cache-Control"] == "no-store"
@@ -158,3 +156,45 @@ def test_directory_server_hides_projection_errors() -> None:
         assert error.value.read() == b'{"error":"unavailable"}'
     finally:
         server.close()
+
+
+def test_controller_operations_require_an_allowlisted_private_client() -> None:
+    """Restrict move submission and status reads to exact private peers."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    submitted: list[dict[str, object]] = []
+    server = AppDirectoryServer(
+        f"127.0.0.1:{port}",
+        lambda: {},
+        lambda payload: submitted.append(payload) or {"state": "queued"},
+        lambda _operation_id: {"state": "moving"},
+        ("127.0.0.1",),
+    )
+    server.start()
+    try:
+        body = json.dumps({"confirmed": True}).encode()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/operations/move",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert response.status == 202
+            assert json.loads(response.read()) == {"state": "queued"}
+        assert submitted == [{"confirmed": True}]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/v1/operations/00000000-0000-0000-0000-000000000000",
+            timeout=2,
+        ) as response:
+            assert json.loads(response.read()) == {"state": "moving"}
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("address", ["8.8.8.8", "192.168.2.1/24", "::1"])
+def test_controller_operation_allowlist_rejects_non_private_ipv4(address: str) -> None:
+    """Reject invalid and public allowlist entries before the listener starts."""
+    with pytest.raises(ValueError):
+        AppDirectoryServer("127.0.0.1:0", lambda: {}, allowed_clients=(address,))

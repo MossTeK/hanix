@@ -38,6 +38,10 @@ class FakeTransactions:
         """Return a put operation."""
         return ("put", key, value, lease) if lease is not None else ("put", key, value)
 
+    def delete(self, key: str) -> tuple[str, str]:
+        """Return a delete operation."""
+        return ("delete", key)
+
 
 class FakeComparison:
     """Represent an etcd comparison until its expected value is supplied."""
@@ -150,4 +154,37 @@ class TestEtcdClient:
                 lease,
             ),
             ("put", "/hanix/v1/owners/web", '{"instance":"web"}'),
+        ]
+
+    def test_operator_request_is_atomic_and_leader_fenced(self) -> None:
+        """Create the audit and leased request together under current leadership."""
+
+        class TransactionClient(FakeClient):
+            """Capture the operator transaction for assertions."""
+
+            def transaction(self, **kwargs: object) -> tuple[bool, object]:
+                self.transaction_arguments = kwargs
+                return True, None
+
+        client = EtcdClient((EtcdEndpoint("node"),))
+        raw = TransactionClient()
+        client._client = raw
+        lease = object()
+        assert client.queue_operator_move(
+            "/hanix/v1/operator/operations/op-1",
+            '{"state":"queued"}',
+            "/hanix/v1/operator/requests/web",
+            '{"operationId":"op-1"}',
+            "leader-session",
+            lease,
+        )
+        transaction = raw.transaction_arguments
+        assert transaction["compare"] == [
+            ("compare", "value", "/hanix/v1/leadership/controller", "leader-session"),
+            ("compare", "version", "/hanix/v1/operator/operations/op-1", 0),
+            ("compare", "version", "/hanix/v1/operator/requests/web", 0),
+        ]
+        assert transaction["success"] == [
+            ("put", "/hanix/v1/operator/operations/op-1", '{"state":"queued"}'),
+            ("put", "/hanix/v1/operator/requests/web", '{"operationId":"op-1"}', lease),
         ]

@@ -3,6 +3,8 @@
 import json
 import sys
 
+import pytest
+
 from hanix.controllerd import ControllerDaemon, _arguments
 
 
@@ -38,6 +40,36 @@ class MemoryClient:
     def get(self, key: str) -> bytes | None:
         """Read one durable record."""
         return self.values.get(key)
+
+    def grant_lease(self, ttl: int) -> object:
+        """Return a marker lease for a short-lived request in these tests."""
+        assert ttl == 900
+        return object()
+
+    def queue_operator_move(
+        self,
+        operation_key: str,
+        operation_value: str,
+        request_key: str,
+        request_value: str,
+        leadership_session: str,
+        request_lease: object,
+    ) -> bool:
+        """Model the atomic leader and empty-key transaction."""
+        assert leadership_session == "leader-session"
+        assert request_lease is not None
+        if operation_key in self.values or request_key in self.values:
+            return False
+        self.values[operation_key] = operation_value.encode()
+        self.values[request_key] = request_value.encode()
+        return True
+
+    def delete_if_value(self, key: str, expected: bytes) -> bool:
+        """Delete the exact queued request value."""
+        if self.values.get(key) != expected:
+            return False
+        del self.values[key]
+        return True
 
     def get_prefix(self, prefix: str) -> tuple[tuple[str, bytes], ...]:
         """Read snapshot records and writes below one etcd prefix."""
@@ -209,6 +241,112 @@ class TestControllerReconciliation:
             "mainUnit": "web.service",
             "resources": {"cpuShares": 100, "memoryBytes": None, "diskBytes": None},
         }
+
+    def test_confirmed_operator_move_is_queued_under_leadership(self) -> None:
+        """Accept only a declared eligible target with explicit confirmation."""
+        daemon = self._daemon(())
+        daemon._client.values["/hanix/v1/manifest/current"] = json.dumps(
+            {"applications": [self._app()]}
+        ).encode()
+        operation_id = "00000000-0000-0000-0000-000000000001"
+        operation = daemon._submit_operator_move(
+            {
+                "operationId": operation_id,
+                "instanceId": "web",
+                "targetNode": "slave-b",
+                "requestedBy": "admin@example.test",
+                "confirmed": True,
+            }
+        )
+        assert operation["state"] == "queued"
+        request = json.loads(daemon._client.values["/hanix/v1/operator/requests/web"])
+        assert request["operationId"] == operation_id
+        assert request["targetNode"] == "slave-b"
+
+    def test_operator_move_rejects_unconfirmed_or_ineligible_target(self) -> None:
+        """Reject missing confirmation and targets outside the app contract."""
+        daemon = self._daemon(())
+        daemon._client.values["/hanix/v1/manifest/current"] = json.dumps(
+            {"applications": [self._app()]}
+        ).encode()
+        base = {
+            "operationId": "00000000-0000-0000-0000-000000000001",
+            "instanceId": "web",
+            "targetNode": "slave-b",
+            "requestedBy": "admin@example.test",
+            "confirmed": True,
+        }
+        with pytest.raises(ValueError, match="confirmation"):
+            daemon._submit_operator_move({**base, "confirmed": False})
+        with pytest.raises(ValueError, match="not eligible"):
+            daemon._submit_operator_move({**base, "targetNode": "node4"})
+
+    def test_operator_move_waits_for_generation_bound_release_before_target(
+        self,
+    ) -> None:
+        """Never assign a requested target before old-owner release proof."""
+        snapshot = self._snapshot()
+        daemon = self._daemon(snapshot)
+        operation_id = "00000000-0000-0000-0000-000000000001"
+        operation_key = f"/hanix/v1/operator/operations/{operation_id}"
+        request_key = "/hanix/v1/operator/requests/web"
+        operation = {
+            "operationId": operation_id,
+            "instanceId": "web",
+            "targetNode": "slave-b",
+            "state": "queued",
+        }
+        daemon._client.values[operation_key] = json.dumps(operation).encode()
+        daemon._client.values[request_key] = json.dumps(
+            {"operationId": operation_id, "targetNode": "slave-b", "expiresAt": 1000}
+        ).encode()
+        assignment_key = "/hanix/v1/assignments/web"
+        current = {
+            "instance": "web",
+            "node_id": "slave-a",
+            "session_id": "boot-a",
+            "generation": 1,
+            "specDigest": "digest",
+            "desiredState": "running",
+            "expiresAt": 130,
+        }
+        daemon._client.values[assignment_key] = json.dumps(current).encode()
+        args = (
+            "web",
+            self._app(),
+            "a" * 40,
+            {"slave-a": {"role": "slave"}, "slave-b": {"role": "slave"}},
+            {"slave-a": "boot-a", "slave-b": "boot-b"},
+            {
+                "slave-a": {"web": {"specDigest": "digest"}},
+                "slave-b": {"web": {"specDigest": "digest"}},
+            },
+            snapshot,
+            100,
+        )
+        daemon._reconcile_application(*args)
+        revoked = json.loads(daemon._client.values[assignment_key])
+        assert revoked["desiredState"] == "revoking"
+        assert revoked["node_id"] == "slave-a"
+
+        released = dict(snapshot)
+        released["/hanix/v1/nodes/slave-a/apps/web"] = json.dumps(
+            {
+                "status": "stopped",
+                "ready": False,
+                "released": True,
+                "sessionId": "boot-a",
+                "ownerSessionId": "boot-a",
+                "generation": 1,
+                "specDigest": "digest",
+                "observedAt": 101,
+            }
+        ).encode()
+        daemon._reconcile_application(*args[:-2], tuple(released.items()), 101)
+        moved = json.loads(daemon._client.values[assignment_key])
+        assert moved["node_id"] == "slave-b"
+        assert moved["generation"] == 2
+        assert moved["operationId"] == operation_id
 
     def test_periodic_timer_reconciles_when_a_webhook_is_missed(
         self, monkeypatch

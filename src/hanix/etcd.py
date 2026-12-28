@@ -127,6 +127,45 @@ class EtcdClient:
         )
         return bool(success)
 
+    def queue_operator_move(
+        self,
+        operation_key: str,
+        operation_value: str,
+        request_key: str,
+        request_value: str,
+        leadership_session: str,
+        request_lease: Any,
+    ) -> bool:
+        """Atomically queue one move only while leader and app request is vacant."""
+        client = self._require_client()
+        compares = [
+            client.transactions.value("/hanix/v1/leadership/controller")
+            == leadership_session,
+            client.transactions.version(operation_key) == 0,
+            client.transactions.version(request_key) == 0,
+        ]
+        success, _ = client.transaction(
+            compare=compares,
+            success=[
+                client.transactions.put(operation_key, operation_value),
+                client.transactions.put(
+                    request_key, request_value, lease=request_lease
+                ),
+            ],
+            failure=[],
+        )
+        return bool(success)
+
+    def delete_if_value(self, key: str, expected: bytes) -> bool:
+        """Delete a consumed one-shot request only if its value is unchanged."""
+        client = self._require_client()
+        success, _ = client.transaction(
+            compare=[client.transactions.value(key) == expected],
+            success=[client.transactions.delete(key)],
+            failure=[],
+        )
+        return bool(success)
+
     def assign_if_leader(
         self,
         assignment_key: str,
