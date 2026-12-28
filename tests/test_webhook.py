@@ -30,6 +30,26 @@ def test_accepts_signed_event_and_rejects_replay() -> None:
         validator.validate(payload, signature, "event-1", 1000)
 
 
+def test_rejects_invalid_signature() -> None:
+    """Reject a payload signed with a key other than the configured secret."""
+    payload = json.dumps(
+        {
+            "repository": "org/fleet",
+            "ref": "refs/heads/main",
+            "revision": "a" * 40,
+        }
+    ).encode()
+    signature = (
+        "sha256="
+        + hmac.new(b"wrong-secret", b"1000." + payload, hashlib.sha256).hexdigest()
+    )
+    validator = WebhookValidator(
+        WebhookPolicy("org/fleet", "refs/heads/main", b"secret"), lambda: 1000.0
+    )
+    with pytest.raises(WebhookError):
+        validator.validate(payload, signature, "event-2", 1000)
+
+
 @pytest.mark.parametrize(
     "field,value", [("repository", "other/fleet"), ("ref", "refs/heads/dev")]
 )

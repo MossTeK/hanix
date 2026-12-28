@@ -78,6 +78,58 @@ class FakeLeader:
     lease = object()
 
 
+class LoopClient:
+    """Record the lifecycle of one controller process."""
+
+    def __init__(self) -> None:
+        """Start with the client disconnected and open."""
+        self.connected = False
+        self.closed = False
+
+    def connect(self) -> None:
+        """Mark the client connected."""
+        self.connected = True
+
+    def close(self) -> None:
+        """Mark the client closed."""
+        self.closed = True
+
+
+class LoopLeader:
+    """Record the controller lease operations across a timer tick."""
+
+    def __init__(self) -> None:
+        """Start with no lease renewals or release."""
+        self.renewals = 0
+        self.released = False
+
+    def acquire(self, ttl: int) -> bool:
+        """Acquire leadership with the controller's expected lease TTL."""
+        assert ttl == 60
+        return True
+
+    def renew(self) -> None:
+        """Record one leader lease renewal."""
+        self.renewals += 1
+
+    def release(self) -> None:
+        """Record graceful leadership release."""
+        self.released = True
+
+
+class StopAfterOneTimer:
+    """Let one periodic reconciliation run, then stop the controller."""
+
+    def __init__(self) -> None:
+        """Initialize a timer that stops on its second wait."""
+        self.waits: list[float] = []
+
+    def wait(self, interval: float) -> bool:
+        """Record the interval and stop after one timer-triggered pass."""
+        self.waits.append(interval)
+        return len(self.waits) == 2
+
+
 class TestControllerReconciliation:
     """Check generic placement, owner retention, failure and safe handoff."""
 
@@ -135,6 +187,32 @@ class TestControllerReconciliation:
             "mainUnit": "web.service",
             "resources": {"cpuShares": 100, "memoryBytes": None, "diskBytes": None},
         }
+
+    def test_periodic_timer_reconciles_when_a_webhook_is_missed(
+        self, monkeypatch
+    ) -> None:
+        """Keep desired-state reconciliation alive without a webhook event."""
+        daemon = object.__new__(ControllerDaemon)
+        client = LoopClient()
+        leader = LoopLeader()
+        stop = StopAfterOneTimer()
+        reconciliations: list[str] = []
+        daemon._client = client
+        daemon._leader = leader
+        daemon._interval = 10
+        daemon._directory_bind = None
+        daemon._stop = stop
+        daemon._publish_desired_manifest = lambda: None
+        daemon._reconcile_applications = lambda: reconciliations.append("timer")
+        monkeypatch.setattr("hanix.controllerd.signal.signal", lambda *_args: None)
+
+        daemon.run()
+
+        assert client.connected and client.closed
+        assert stop.waits == [10, 10]
+        assert reconciliations == ["timer"]
+        assert leader.renewals == 3
+        assert leader.released
 
     def test_routes_require_fresh_ready_owner_and_follow_declared_policy(self) -> None:
         """Publish declared VIP route only for its current ready assignment."""
