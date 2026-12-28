@@ -36,7 +36,8 @@ in
         const verb = action.lookup("verb");
         if (subject.user === ${agentUser} &&
             action.id === "org.freedesktop.systemd1.manage-units" &&
-            units.indexOf(unit) !== -1 && ["start", "stop"].indexOf(verb) !== -1) {
+            units.indexOf(unit) !== -1 &&
+            ["start", "stop", "reset-failed"].indexOf(verb) !== -1) {
           return polkit.Result.YES;
         }
       });
