@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event
 from typing import cast
 
+from hanix.directory import AppDirectoryServer, build_app_directory
 from hanix.etcd import EtcdClient, EtcdEndpoint
 from hanix.leader import LeaderElector
 from hanix.manifest import DesiredManifestPublisher, ManifestError
@@ -26,6 +27,7 @@ class ControllerDaemon:
             self._client, arguments.controller_id, arguments.session_id
         )
         self._interval = arguments.interval
+        self._directory_bind = arguments.directory_bind
         self._manifest_directory = Path("/etc/hanix")
         self._stop = Event()
 
@@ -34,9 +36,15 @@ class ControllerDaemon:
         self._client.connect()
         signal.signal(signal.SIGTERM, self._request_stop)
         signal.signal(signal.SIGINT, self._request_stop)
+        directory: AppDirectoryServer | None = None
         try:
             if not self._leader.acquire(ttl=60):
                 raise RuntimeError("controller leadership is already held")
+            if self._directory_bind:
+                directory = AppDirectoryServer(
+                    self._directory_bind, self._app_directory
+                )
+                directory.start()
             self._publish_desired_manifest()
             self._leader.renew()
             while not self._stop.wait(self._interval):
@@ -44,8 +52,17 @@ class ControllerDaemon:
                 self._reconcile_applications()
                 self._leader.renew()
         finally:
+            if directory is not None:
+                directory.close()
             self._leader.release()
             self._client.close()
+
+    def _app_directory(self) -> dict[str, object]:
+        """Build a safe directory from accepted registry metadata and fresh routes."""
+        return build_app_directory(
+            self._client.get("/hanix/v1/manifest/current"),
+            self._client.get("/hanix/v1/routes/current"),
+        )
 
     def _request_stop(self, signum: int, _frame: object) -> None:
         """Request graceful lease release for a process termination signal."""
@@ -849,6 +866,10 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--endpoint", action="append", default=["127.0.0.1"])
     parser.add_argument("--interval", type=float, default=10.0)
+    parser.add_argument(
+        "--directory-bind",
+        help="optional private IPv4 address:port for the read-only app directory",
+    )
     return parser.parse_args()
 
 

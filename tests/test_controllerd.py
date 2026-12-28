@@ -1,8 +1,30 @@
 """Verify generic, leader-fenced app assignment and failover reconciliation."""
 
 import json
+import sys
 
-from hanix.controllerd import ControllerDaemon
+from hanix.controllerd import ControllerDaemon, _arguments
+
+
+def test_controller_parses_private_directory_bind(monkeypatch) -> None:
+    """Accept the directory listener argument used by the fleet service."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hanix-controller",
+            "--controller-id",
+            "node1",
+            "--session-id",
+            "test-session",
+            "--directory-bind",
+            "192.168.2.201:8787",
+        ],
+    )
+
+    arguments = _arguments()
+
+    assert arguments.directory_bind == "192.168.2.201:8787"
 
 
 class MemoryClient:
