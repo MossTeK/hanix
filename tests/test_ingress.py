@@ -102,16 +102,53 @@ def test_caddy_renderer_allows_only_declared_frame_ancestors() -> None:
 
     assert [handler["handler"] for handler in rendered[0]["handle"]] == [
         "headers",
+        "headers",
         "reverse_proxy",
     ]
     assert rendered[0]["handle"][0]["response"] == {
-        "delete": ["X-Frame-Options"],
+        "deferred": True,
         "add": {
             "Content-Security-Policy": [
                 "frame-ancestors 'self' https://hanix.example.test"
             ]
         },
     }
+    assert rendered[0]["handle"][1]["response"] == {
+        "deferred": True,
+        "delete": ["X-Frame-Options"],
+        "replace": {
+            "Content-Security-Policy": [
+                {"search_regexp": r"frame-ancestors\s+[^;]*", "replace": ""}
+            ]
+        },
+    }
+
+
+def test_caddy_renderer_replaces_only_upstream_frame_ancestors() -> None:
+    """Keep upstream CSP directives while replacing their ancestor list."""
+    route = CaddyRouteRenderer.render(
+        [
+            {
+                "instanceId": "private-app",
+                "domain": "private.example.test",
+                "address": "192.0.2.20",
+                "port": 8080,
+                "frameAncestors": ["https://portal.example.test"],
+            }
+        ],
+        [],
+    )[0]
+
+    add_headers, replace_headers = [handler["response"] for handler in route["handle"][:2]]
+    assert add_headers["deferred"] is True
+    assert add_headers["add"]["Content-Security-Policy"] == [
+        "frame-ancestors 'self' https://portal.example.test"
+    ]
+    assert replace_headers["deferred"] is True
+    assert replace_headers["delete"] == ["X-Frame-Options"]
+    assert replace_headers["replace"]["Content-Security-Policy"][0]["search_regexp"] == (
+        r"frame-ancestors\s+[^;]*"
+    )
 
 
 def test_caddy_renderer_fails_closed_on_invalid_frame_ancestor() -> None:

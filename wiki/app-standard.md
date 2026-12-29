@@ -29,9 +29,11 @@ fail Nix evaluation.
 
 An app may declare exact HTTPS origins in `web.frameAncestors` when it is
 designed to render inside those trusted Portal origins. HaNix Caddy removes an
-upstream `X-Frame-Options` response header only for that app route and adds a
-`Content-Security-Policy: frame-ancestors 'self' ...` allowlist. Without this
-declaration, Caddy preserves the application's existing frame policy.
+upstream `X-Frame-Options` response header and replaces only the upstream CSP
+`frame-ancestors` directive for that app route, preserving its other CSP
+directives. It then adds a `Content-Security-Policy: frame-ancestors 'self'
+...` allowlist. Without this declaration, Caddy preserves the application's
+existing frame policy.
 
 ## Runtime contract
 
