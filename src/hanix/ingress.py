@@ -127,11 +127,28 @@ class CaddyRouteRenderer:
                     {
                         "handler": "headers",
                         "response": {
-                            "delete": ["X-Frame-Options"],
+                            "deferred": True,
                             "add": {
                                 "Content-Security-Policy": [
                                     "frame-ancestors 'self' "
                                     + " ".join(frame_ancestors)
+                                ]
+                            },
+                        },
+                    }
+                )
+                handle.append(
+                    {
+                        "handler": "headers",
+                        "response": {
+                            "deferred": True,
+                            "delete": ["X-Frame-Options"],
+                            "replace": {
+                                "Content-Security-Policy": [
+                                    {
+                                        "search_regexp": r"frame-ancestors\s+[^;]*",
+                                        "replace": "",
+                                    }
                                 ]
                             },
                         },
