@@ -405,6 +405,7 @@ class ControllerDaemon:
                     "port": port,
                     "protocol": "http",
                     "sso": app.get("sso", {}),
+                    "frameAncestors": web.get("frameAncestors", []),
                     "nodeId": node,
                     "address": address,
                     "generation": assignment["generation"],

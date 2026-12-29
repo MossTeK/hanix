@@ -24,6 +24,11 @@ in
       enable = mkOption { type = types.bool; default = false; };
       domain = mkOption { type = types.nullOr types.str; default = null; };
       serveVip = mkOption { type = types.bool; default = false; };
+      frameAncestors = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Exact HTTPS origins allowed to frame this app through HaNix ingress.";
+      };
     };
     sso = {
       enable = mkOption { type = types.bool; default = false; };
@@ -65,6 +70,8 @@ in
     { assertion = !settings.storageRequired || (settings.capabilities.storage && settings.storage != [ ]); message = "app ${name} requires supported storage"; }
     { assertion = !(settings.placement.groups != [ ] && settings.placement.nodes != [ ]); message = "app ${name} placement cannot mix groups and nodes"; }
     { assertion = !settings.web.serveVip || settings.web.enable; message = "app ${name} VIP publication requires web.enable"; }
+    { assertion = settings.web.frameAncestors == [ ] || settings.web.enable; message = "app ${name} frame ancestors require web.enable"; }
+    { assertion = builtins.all (origin: builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?" origin != null) settings.web.frameAncestors; message = "app ${name} frame ancestors must be exact HTTPS origins without paths"; }
     { assertion = settings.readiness != "http" || (builtins.substring 0 1 settings.readinessPath == "/"); message = "app ${name} HTTP readiness path must be absolute"; }
     { assertion = !settings.enabled || settings.appType != "singleton" || settings.mainUnit != null; message = "app ${name} singleton requires a main unit"; }
   ];

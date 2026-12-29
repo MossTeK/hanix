@@ -90,6 +90,11 @@ class CaddyRouteRenderer:
             except ValueError:
                 continue
             handle: list[dict[str, Any]] = []
+            frame_ancestors = CaddyRouteRenderer._frame_ancestors(
+                route.get("frameAncestors", [])
+            )
+            if frame_ancestors is None:
+                continue
             if isinstance(sso, dict) and sso.get("enable") is True:
                 auth_url = sso.get("authUrl")
                 parsed = urlsplit(auth_url) if isinstance(auth_url, str) else None
@@ -117,6 +122,21 @@ class CaddyRouteRenderer:
                         ],
                     }
                 )
+            if frame_ancestors:
+                handle.append(
+                    {
+                        "handler": "headers",
+                        "response": {
+                            "delete": ["X-Frame-Options"],
+                            "add": {
+                                "Content-Security-Policy": [
+                                    "frame-ancestors 'self' "
+                                    + " ".join(frame_ancestors)
+                                ]
+                            },
+                        },
+                    }
+                )
             handle.append(
                 {
                     "handler": "reverse_proxy",
@@ -132,3 +152,37 @@ class CaddyRouteRenderer:
                 }
             )
         return generated + retained
+
+    @staticmethod
+    def _frame_ancestors(value: object) -> list[str] | None:
+        """Accept only explicit HTTPS origins for a route's frame policy."""
+        if not isinstance(value, list):
+            return None
+        ancestors: list[str] = []
+        for origin in value:
+            if not isinstance(origin, str):
+                return None
+            try:
+                parsed = urlsplit(origin)
+                port = parsed.port
+            except ValueError:
+                return None
+            if (
+                parsed.scheme != "https"
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or parsed.hostname is None
+                or re.fullmatch(r"[A-Za-z0-9.-]+", parsed.hostname) is None
+            ):
+                return None
+            if port is not None and not 1 <= port <= 65535:
+                return None
+            normalized = f"https://{parsed.hostname.lower()}"
+            if port is not None and port != 443:
+                normalized += f":{port}"
+            if normalized not in ancestors:
+                ancestors.append(normalized)
+        return ancestors
