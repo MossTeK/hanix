@@ -85,6 +85,53 @@ def test_caddy_renderer_enforces_declared_forward_auth_before_proxy() -> None:
     assert rendered[0]["handle"][0]["uri"] == "/outpost.goauthentik.io/auth/caddy"
 
 
+def test_caddy_renderer_allows_only_declared_frame_ancestors() -> None:
+    """Replace upstream XFO only for a route with explicit HTTPS ancestors."""
+    rendered = CaddyRouteRenderer.render(
+        [
+            {
+                "instanceId": "forgejo",
+                "domain": "forgejo.example.test",
+                "address": "192.0.2.20",
+                "port": 3000,
+                "frameAncestors": ["https://HaNix.example.test", "https://hanix.example.test"],
+            }
+        ],
+        [],
+    )
+
+    assert [handler["handler"] for handler in rendered[0]["handle"]] == [
+        "headers",
+        "reverse_proxy",
+    ]
+    assert rendered[0]["handle"][0]["response"] == {
+        "delete": ["X-Frame-Options"],
+        "add": {
+            "Content-Security-Policy": [
+                "frame-ancestors 'self' https://hanix.example.test"
+            ]
+        },
+    }
+
+
+def test_caddy_renderer_fails_closed_on_invalid_frame_ancestor() -> None:
+    """Do not publish a route when an origin is not a bare HTTPS origin."""
+    rendered = CaddyRouteRenderer.render(
+        [
+            {
+                "instanceId": "private-app",
+                "domain": "private.example.test",
+                "address": "192.0.2.20",
+                "port": 8080,
+                "frameAncestors": ["https://[invalid"],
+            }
+        ],
+        [],
+    )
+
+    assert rendered == []
+
+
 def test_caddy_renderer_drops_enabled_sso_without_safe_auth_url() -> None:
     """Fail closed when declared SSO cannot be rendered safely."""
     rendered = CaddyRouteRenderer.render(

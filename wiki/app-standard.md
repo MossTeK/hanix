@@ -27,6 +27,12 @@ app flake owns its defaults and exported contract; the registry lock file pins
 the app source. Unknown app names and invalid or unsupported contract values
 fail Nix evaluation.
 
+An app may declare exact HTTPS origins in `web.frameAncestors` when it is
+designed to render inside those trusted Portal origins. HaNix Caddy removes an
+upstream `X-Frame-Options` response header only for that app route and adds a
+`Content-Security-Policy: frame-ancestors 'self' ...` allowlist. Without this
+declaration, Caddy preserves the application's existing frame policy.
+
 ## Runtime contract
 
 Nix installs application packages and allowlisted systemd units without

@@ -403,7 +403,12 @@ class TestControllerReconciliation:
         app = {
             **self._app(),
             "port": 8080,
-            "web": {"enable": True, "serveVip": True, "domain": "app.test"},
+            "web": {
+                "enable": True,
+                "serveVip": True,
+                "domain": "app.test",
+                "frameAncestors": ["https://portal.example.test"],
+            },
             "sso": {"enable": True, "provider": "oidc"},
         }
 
@@ -416,6 +421,7 @@ class TestControllerReconciliation:
                 "port": 8080,
                 "protocol": "http",
                 "sso": {"enable": True, "provider": "oidc"},
+                "frameAncestors": ["https://portal.example.test"],
                 "nodeId": "slave-a",
                 "address": "192.0.2.10",
                 "generation": 4,
